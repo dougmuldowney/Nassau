@@ -399,6 +399,49 @@
     font-family:'Roboto Slab',serif;font-weight:700;font-size:1.05rem;
   }
 
+  /* ---------- Hole picker, gaps, final screen ---------- */
+  .top-actions{display:flex;gap:6px;flex-shrink:0;}
+  .hole-picker{display:grid;grid-template-columns:repeat(9,1fr);gap:4px;margin-bottom:14px;}
+  .hole-picker button{
+    height:34px;padding:0;border:1px solid var(--line);border-radius:4px;background:#fff;
+    font-family:'IBM Plex Mono',monospace;font-size:0.76rem;color:var(--ink-soft);cursor:pointer;
+  }
+  .hole-picker button.done{background:var(--line-soft);color:var(--ink);}
+  .hole-picker button.missing{border-color:var(--flag);color:var(--flag);}
+  .hole-picker button.cur{background:var(--ink);border-color:var(--ink);color:var(--card);font-weight:700;}
+  .segmented button:disabled{cursor:default;opacity:0.55;}
+  .segmented button.active:disabled{opacity:1;}
+  .gap-note{margin:0 0 14px;}
+  .link-btn{
+    background:none;border:none;padding:4px 2px;cursor:pointer;color:var(--ink);
+    font-family:inherit;font-size:inherit;text-decoration:underline;
+  }
+  table.grid [data-hole]{cursor:pointer;}
+  .final-head{text-align:center;padding:22px 16px;}
+  .final-head .fh-where{
+    font-family:'IBM Plex Mono',monospace;font-size:0.7rem;text-transform:uppercase;
+    letter-spacing:0.06em;color:var(--ink-soft);
+  }
+  .final-head .fh-result{
+    font-family:'Roboto Slab',serif;font-weight:700;font-size:1.8rem;line-height:1.2;
+    margin:8px 0;overflow-wrap:anywhere;
+  }
+  .final-head .fh-holes{font-size:0.85rem;color:var(--ink-soft);}
+  .bet-line{
+    display:flex;justify-content:space-between;align-items:baseline;gap:10px;
+    padding:8px 0;border-bottom:1px dashed var(--line);font-size:0.9rem;
+  }
+  .bet-line.press{padding-left:16px;}
+  .bet-line .bl-name{color:var(--ink-soft);}
+  .bet-line .bl-val{text-align:right;font-weight:600;}
+  .bet-line .bl-val small{font-weight:400;color:var(--ink-soft);font-size:0.8rem;margin-left:6px;}
+  table.grid.nine{min-width:0;table-layout:fixed;margin-bottom:12px;}
+  table.grid.nine th:first-child{width:21%;text-align:left;padding-left:6px;}
+  table.grid.nine th:last-child{width:11%;}
+  table.grid.nine td.label{overflow:hidden;text-overflow:ellipsis;padding-left:6px;}
+  table.grid.nine td.pop::after{margin-left:0;}
+  table.grid.nine td.counted{background:rgba(124,139,111,0.28);color:var(--ink);}
+
   .foot-note{
     text-align:center;font-size:0.68rem;color:var(--ink-soft);
     font-family:'IBM Plex Mono',monospace;margin-top:24px;line-height:1.6;
@@ -409,12 +452,18 @@
 <div class="wrap" id="app"></div>
 
 <script>
+// Names are typed by hand, read off a photo, or downloaded from the shared list,
+// so none of them may reach innerHTML unescaped.
+function esc(v){
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+}
+
 /* ============ STATE ============ */
 const STORAGE_KEY = 'nassau-ledger-match-v2';
 
 function defaultState(){
   return {
-    stage: 'setup', // setup -> strokes -> match
+    stage: 'setup', // setup -> strokes -> match -> final
     numPlayers: 2,
     players: [
       {name:'Player 1', handicap:0},
@@ -428,7 +477,8 @@ function defaultState(){
     strokes: [ Array(18).fill(0), Array(18).fill(0) ], // per player, per hole: strokes received (0,1,2)
     course: null, // {name, si:[18], par:[18], ladiesSi} once a scorecard is loaded
     holes: Array.from({length:18}, ()=>({scores:[null,null]})),
-    currentHole:1
+    currentHole:1,
+    playedOn: null // when the first hole was opened, for the final screen
   };
 }
 
@@ -479,10 +529,12 @@ function saveCourses(list){
 function courseKey(c){
   return (c.name||'').trim().toLowerCase();
 }
-// What the picker shows, in one precedence order: a course you edited yourself
-// shadows the shared copy, which shadows the built-in. Kept separate from
-// loadCourses() so saving or deleting only ever touches your own list -- a
-// built-in or a shared course must not land in localStorage just by being shown.
+// What the picker shows. Between your copy of a course and the shared one, the
+// more recent edit wins, so a correction someone else makes reaches you even if
+// you once saved that course yourself. Either one shadows the built-in. Kept
+// separate from loadCourses() so saving or deleting only ever touches your own
+// list: a built-in or a shared course must not land in localStorage just by
+// being shown.
 function allCourses(){
   // Dedupe your own list before anything else. Courses saved by an older build
   // carried a tee and were keyed on it, so "Sahalee / Blue" and "Sahalee /
@@ -494,11 +546,15 @@ function allCourses(){
     const prev = byKey.get(k);
     if(!prev || (c.savedAt || 0) >= (prev.savedAt || 0)) byKey.set(k, c);
   });
+  const shared = loadSharedCache()
+    .filter(c => {
+      const own = byKey.get(courseKey(c));
+      return !own || (own.savedAt || 0) <= (c.updatedAt || 0);
+    })
+    .map(c => Object.assign({}, c, {shared:true}));
+  shared.forEach(c => byKey.delete(courseKey(c)));
   const mine = [...byKey.values()];
   const taken = new Set(byKey.keys());
-  const shared = loadSharedCache()
-    .filter(c => !taken.has(courseKey(c)))
-    .map(c => Object.assign({}, c, {shared:true}));
   shared.forEach(c => taken.add(courseKey(c)));
   const builtins = BUILTIN_COURSES
     .filter(c => !taken.has(courseKey(c)))
@@ -511,7 +567,7 @@ function rememberCourse(course){
   const key = courseKey(course);
   const at = list.findIndex(c => courseKey(c) === key);
   const entry = { name:course.name, si:course.si.slice(), par:course.par.slice(),
-                  ladiesSi: course.ladiesSi ? course.ladiesSi.slice() : null, savedAt: Date.now() };
+                  ladiesSi: course.ladiesSi ? course.ladiesSi.slice() : null, savedAt: Date.now(), synced:false };
   if(at >= 0) list[at] = entry; else list.push(entry);
   list.sort((a,b)=> (a.name||'').localeCompare(b.name||''));
   saveCourses(list);
@@ -520,15 +576,15 @@ function forgetCourse(key){
   saveCourses(loadCourses().filter(c => courseKey(c) !== key));
 }
 /* ---------- Shared course library ---------- */
-// Courses live in a Netlify Blob so a card scanned on one phone shows up on
-// everyone else's. The network is not on the critical path, though: a golf
-// course is exactly where signal fails, so the last known list is mirrored into
-// localStorage and used whenever the fetch does not come back. The app is fully
-// usable offline; it just stops learning about new courses.
+// Courses are kept permanently in Netlify Blobs so a card scanned on one phone
+// shows up on everyone else's. The network is not on the critical path, though:
+// a golf course is exactly where signal fails. So the last known list is
+// mirrored into localStorage, and a course saved with no signal waits in your
+// own list, marked unsynced, until it can be sent.
 const SHARED_CACHE_KEY = 'nassau-ledger-shared-v1';
 const COURSES_ENDPOINT = '/.netlify/functions/courses';
 
-// 'idle' | 'syncing' | 'ok' | 'offline'
+// 'idle' | 'syncing' | 'ok' | 'offline' | 'locked' (needs the group code)
 let sharedState = { status:'idle', error:'' };
 
 function loadSharedCache(){
@@ -542,56 +598,92 @@ function saveSharedCache(list){
   try{ localStorage.setItem(SHARED_CACHE_KEY, JSON.stringify(list)); }catch(e){}
 }
 
-async function fetchSharedCourses(){
-  sharedState = { status:'syncing', error:'' };
-  try{
-    const res = await fetch(COURSES_ENDPOINT);
-    const data = await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data.error || ('Sync failed (' + res.status + ').'));
-    saveSharedCache(data.courses || []);
-    sharedState = { status:'ok', error:'' };
-  }catch(err){
-    // Not an error state the user needs to act on -- the cached list still
-    // works, so this only explains why a course someone else added is missing.
-    sharedState = { status:'offline', error: err.message || 'Offline' };
-  }
-  render();
+// The server may ask for a group code before it changes anything. Only ask the
+// user when they have just tapped something; a background sync stays quiet. The
+// server answers a good code with a cookie, so this is asked once per phone.
+async function groupFetch(url, opts, interactive){
+  const res = await fetch(url, opts);
+  if(res.status !== 401 || !interactive) return res;
+  const code = prompt('Enter your group code');
+  if(!code || !code.trim()) return res;
+  const headers = Object.assign({}, opts.headers, {'X-Nassau-Code': encodeURIComponent(code.trim())});
+  return fetch(url, Object.assign({}, opts, { headers }));
 }
 
-// Best-effort push. The local save has already happened by the time this runs,
-// so a failure here costs the sharing, never the course.
-async function pushSharedCourse(course){
-  try{
-    const res = await fetch(COURSES_ENDPOINT, {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ course })
-    });
-    const data = await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data.error || 'Could not share this course.');
-    saveSharedCache(data.courses || []);
-    sharedState = { status:'ok', error:'' };
-  }catch(err){
-    sharedState = { status:'offline', error: err.message || 'Could not share this course.' };
+async function sendCourses(method, body, interactive){
+  const res = await groupFetch(COURSES_ENDPOINT, {
+    method,
+    headers:{'Content-Type':'application/json'},
+    body: body ? JSON.stringify(body) : undefined
+  }, interactive);
+  const data = await res.json().catch(()=>null);
+  if(!res.ok || !data || !Array.isArray(data.courses)){
+    const err = new Error((data && data.error) || ('Sync failed (' + res.status + ').'));
+    err.status = res.status;
+    throw err;
   }
-  render();
+  saveSharedCache(data.courses);
+}
+
+// Courses on this phone the server does not have yet. One with an incomplete
+// stroke index stays here until it is finished: nobody else could use it.
+// Courses saved by older builds have no `synced` flag and are sent once.
+function pendingCourses(){
+  return loadCourses().filter(c => !c.synced && !c.rejected && courseUsable(c));
+}
+function markCourse(sent, changes){
+  saveCourses(loadCourses().map(c =>
+    // Compare savedAt too, so an edit made while this was in flight still goes.
+    courseKey(c) === courseKey(sent) && c.savedAt === sent.savedAt ? Object.assign({}, c, changes) : c));
+}
+
+let syncAgain = null; // null = not running, else {wanted, interactive}
+
+// Fetch the shared list and send anything waiting. The local save has always
+// happened by the time this runs, so a failure costs the sharing for now, never
+// the course.
+async function syncCourses(interactive){
+  if(syncAgain){
+    syncAgain.wanted = true;
+    syncAgain.interactive = syncAgain.interactive || !!interactive;
+    return;
+  }
+  syncAgain = { wanted:false, interactive:false };
+  sharedState = { status:'syncing', error:'' };
+  refreshCourseCard();
+  try{
+    await sendCourses('GET');
+    let error = '';
+    for(const c of pendingCourses()){
+      try{
+        await sendCourses('POST', { course:c }, interactive);
+        markCourse(c, { synced:true });
+      }catch(err){
+        // 400 means this course will never be accepted as it stands. Set it
+        // aside so it cannot block the others; saving it again clears the mark.
+        if(err.status !== 400) throw err;
+        markCourse(c, { rejected:true });
+        error = c.name + ' was not shared: ' + err.message;
+      }
+    }
+    sharedState = { status:'ok', error };
+  }catch(err){
+    sharedState = { status: err.status === 401 ? 'locked' : 'offline', error: err.message || 'Offline' };
+  }
+  const again = syncAgain;
+  syncAgain = null;
+  refreshCourseCard();
+  if(again.wanted) syncCourses(again.interactive);
 }
 
 async function deleteSharedCourse(key){
   try{
-    const res = await fetch(COURSES_ENDPOINT, {
-      method:'DELETE',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ key })
-    });
-    const data = await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data.error || 'Could not remove this course.');
-    saveSharedCache(data.courses || []);
+    await sendCourses('DELETE', { key }, true);
     sharedState = { status:'ok', error:'' };
   }catch(err){
-    sharedState = { status:'offline', error: err.message || 'Could not remove this course.' };
+    sharedState = { status:'ok', error:'Could not remove that course from the shared list: ' + err.message };
   }
-  render();
+  refreshCourseCard();
 }
 
 // True when this course exists in the user's own saved list, as opposed to
@@ -749,6 +841,46 @@ function settle(thread, stake){
   return {a:-stake, b:stake, tie:false};
 }
 
+// Every bet with its result, in display order, plus the running money. Both the
+// match page and the final screen read from here so they cannot disagree.
+function settleAll(){
+  const t = buildAllThreads();
+  const lines = [];
+  let totalA = 0, totalB = 0, anySettled = false;
+  [['Front 9', t.front, state.stakeFront], ['Back 9', t.back, state.stakeBack],
+   ['Overall 18', t.overall, state.stake18]].forEach(([label, main, stake]) => {
+    flatten(main).forEach(({thread, depth}) => {
+      const result = settle(thread, depth===0 ? stake : state.stakePress);
+      if(result){ totalA += result.a; totalB += result.b; }
+      if(result && !result.tie) anySettled = true;
+      lines.push({ thread, depth, result,
+        label: depth===0 ? label : 'Press ' + thread.start + '\u2013' + thread.end });
+    });
+  });
+  return { lines, totalA, totalB, anySettled, overall: t.overall };
+}
+
+function money(n){
+  const v = Math.abs(n);
+  return '$' + (Number.isInteger(v) ? v : v.toFixed(2));
+}
+
+function hasScores(){
+  return state.holes.some(h => h.scores.some(v => v != null));
+}
+function roundComplete(){
+  return state.holes.every((h, i) => sideWinner(i+1) !== null);
+}
+// Holes left without a result although a later hole has a score. A bet is
+// counted hole by hole, so it stops dead at the first of these.
+function missingHoles(){
+  let last = 0;
+  state.holes.forEach((h, i) => { if(h.scores.some(v => v != null)) last = i+1; });
+  const out = [];
+  for(let h = 1; h < last; h++) if(sideWinner(h) === null) out.push(h);
+  return out;
+}
+
 /* ============ HANDICAP / POPS ============ */
 
 function computePops(){
@@ -802,6 +934,11 @@ function resizePlayerArrays(){
 const app = document.getElementById('app');
 
 function render(){
+  // The grid scrolls sideways on a phone and is rebuilt on every tap, so put it
+  // back where it was.
+  const oldGrid = document.getElementById('grid-wrap');
+  const gridScroll = oldGrid ? oldGrid.scrollLeft : 0;
+
   app.innerHTML = '';
   app.appendChild(renderHeader());
   if(state.stage === 'setup'){
@@ -809,16 +946,52 @@ function render(){
     app.appendChild(renderSetup());
   } else if(state.stage === 'strokes'){
     app.appendChild(renderStrokes());
+  } else if(state.stage === 'final'){
+    renderFinal().forEach(el => app.appendChild(el));
   } else {
+    const gaps = renderGapNote();
+    if(gaps) app.appendChild(gaps);
     app.appendChild(renderBoard());
     app.appendChild(renderHoleEntry());
     app.appendChild(renderGrid());
     app.appendChild(renderSummary());
+    document.getElementById('grid-wrap').scrollLeft = gridScroll;
   }
   const foot = document.createElement('div');
   foot.className = 'foot-note';
   foot.textContent = 'Nassau Ledger \u2014 scores saved on this device only.';
   app.appendChild(foot);
+  saveDraft();
+}
+
+// Repaint only the course card, for news that arrives from the network while
+// someone is typing in the form below it. Left alone mid-review: the draft is
+// theirs.
+function refreshCourseCard(){
+  const old = document.getElementById('course-card');
+  if(old && !scanUI.editing) old.replaceWith(renderCourseCard());
+}
+
+function goToStage(stage){
+  state.stage = stage;
+  if(stage === 'match' && !state.playedOn) state.playedOn = Date.now();
+  save(); render();
+  window.scrollTo(0, 0);
+}
+
+function goToHole(hole){
+  state.stage = 'match';
+  state.currentHole = hole;
+  save(); render();
+  document.getElementById('hole-entry').scrollIntoView({ block:'start' });
+}
+
+function newMatch(){
+  if(confirm('Start a new match? This clears the current scorecard.')){
+    state = defaultState();
+    save(); render();
+    window.scrollTo(0, 0);
+  }
 }
 
 function renderHeader(){
@@ -827,18 +1000,20 @@ function renderHeader(){
   const left = document.createElement('div');
   left.innerHTML = '<h1>Nassau Ledger</h1><div class="sub">Match play \u00b7 auto press \u00b7 handicap</div>';
   h.appendChild(left);
-  if(state.stage === 'match'){
+  const actions = document.createElement('div');
+  actions.className = 'top-actions';
+  const add = (text, onclick) => {
     const btn = document.createElement('button');
     btn.className = 'newmatch';
-    btn.textContent = 'New match';
-    btn.onclick = () => {
-      if(confirm('Start a new match? This clears the current scorecard.')){
-        state = defaultState();
-        save(); render();
-      }
-    };
-    h.appendChild(btn);
-  }
+    btn.textContent = text;
+    btn.onclick = onclick;
+    actions.appendChild(btn);
+  };
+  // Scores survive a trip back through setup, so a wrong handicap or stake can
+  // be fixed on the 7th without starting over.
+  if(state.stage === 'match') add('Edit setup', () => goToStage('setup'));
+  if(state.stage === 'match' || hasScores()) add('New match', newMatch);
+  h.appendChild(actions);
   return h;
 }
 
@@ -875,7 +1050,7 @@ function selectAllOnFirstClick(input){
 function mkField(labelText, id, value, type='text', extra){
   const wrap = document.createElement('label');
   wrap.className = 'field';
-  wrap.innerHTML = '<span>'+labelText+'</span>';
+  wrap.innerHTML = '<span>'+esc(labelText)+'</span>';
   const input = document.createElement('input');
   input.type = type;
   input.id = id;
@@ -891,10 +1066,47 @@ function mkField(labelText, id, value, type='text', extra){
 
 /* ---------- Course card: scan, review, reuse ---------- */
 
-// Transient UI state for the scan. Deliberately not in `state`: a half-finished
-// scan is not worth restoring across a reload, and persisting the draft would
-// let a bad read outlive the page that could fix it.
-let scanUI = { busy:false, error:'', warnings:[], draft:null, editing:false };
+// UI state for the course card. Kept out of `state` because it belongs to the
+// course, not the match. The draft being reviewed has its own storage key, so a
+// scan survives the phone dropping the page before it is saved.
+const DRAFT_KEY = 'nassau-ledger-draft-v1';
+let scanUI = loadDraft();
+
+function idleScan(){ return { busy:false, error:'', warnings:[], draft:null, editing:false }; }
+function loadDraft(){
+  try{
+    const d = JSON.parse(localStorage.getItem(DRAFT_KEY));
+    if(d && d.draft && Array.isArray(d.draft.si) && Array.isArray(d.draft.par)){
+      return Object.assign(idleScan(), { draft:d.draft, warnings:d.warnings || [], editing:true });
+    }
+  }catch(e){}
+  return idleScan();
+}
+function saveDraft(){
+  try{
+    if(scanUI.editing && scanUI.draft){
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({ draft:scanUI.draft, warnings:scanUI.warnings }));
+    } else {
+      localStorage.removeItem(DRAFT_KEY);
+    }
+  }catch(e){}
+}
+
+// One file input for the life of the page. The card around the button can be
+// repainted while the camera is open, and an input removed with it could lose
+// the photo.
+const fileInput = document.createElement('input');
+fileInput.type = 'file';
+fileInput.accept = 'image/*';
+// Opens the camera directly on a phone, which is where this gets used.
+fileInput.capture = 'environment';
+fileInput.style.display = 'none';
+fileInput.onchange = () => {
+  const file = fileInput.files[0];
+  if(file) scanScorecard(file);
+  fileInput.value = ''; // so the same photo can be picked again
+};
+document.body.appendChild(fileInput);
 
 // Netlify caps a function request at 6MB and Claude downsamples anything over
 // ~1568px anyway, so shrink before upload: smaller payload, faster round-trip,
@@ -927,11 +1139,11 @@ async function scanScorecard(file){
   render();
   try{
     const imageBase64 = await fileToScaledJpeg(file, 1600);
-    const res = await fetch('/.netlify/functions/scan-scorecard', {
+    const res = await groupFetch('/.netlify/functions/scan-scorecard', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ imageBase64, mediaType:'image/jpeg' })
-    });
+    }, true);
     const data = await res.json().catch(()=>({error:'Unreadable response from the scanner.'}));
     if(!res.ok) throw new Error(data.error || ('Scan failed (' + res.status + ').'));
     scanUI = {
@@ -965,6 +1177,7 @@ function blankDraft(){
 function renderCourseCard(){
   const card = document.createElement('div');
   card.className = 'card';
+  card.id = 'course-card';
   card.innerHTML = '<h2>Course</h2>';
 
   // --- Loaded course, not being edited ---
@@ -974,7 +1187,7 @@ function renderCourseCard(){
     const info = document.createElement('div');
     info.style.minWidth = '0';
     const usable = courseUsable(state.course);
-    info.innerHTML = '<div class="cl-name">' + (state.course.name || 'Unnamed course') + '</div>' +
+    info.innerHTML = '<div class="cl-name">' + esc(state.course.name || 'Unnamed course') + '</div>' +
       '<div class="cl-meta">' +
       (usable ? 'strokes allocate automatically' : 'stroke index incomplete') + '</div>';
     line.appendChild(info);
@@ -1007,6 +1220,7 @@ function renderCourseCard(){
       del.className = 'cl-act danger';
       del.textContent = 'Delete';
       del.onclick = () => {
+        if(!confirm('Remove this course from the list for everyone?')) return;
         const key = courseKey(state.course);
         forgetCourse(key);
         state.course = null;
@@ -1020,7 +1234,7 @@ function renderCourseCard(){
     if(!usable){
       const warn = document.createElement('div');
       warn.className = 'scan-warn';
-      warn.textContent = 'The stroke indexes are not a complete 1–18 set, so strokes still have to be assigned by hand. Tap Edit to fill the gaps.';
+      warn.textContent = 'The stroke indexes are not a complete 1–18 set, so strokes still have to be assigned by hand and the course is kept on this phone only. Tap Edit to fill the gaps.';
       card.appendChild(warn);
     }
     return card;
@@ -1032,13 +1246,17 @@ function renderCourseCard(){
 
     // No tee field: par and stroke index are the same from every tee box, so
     // asking for it would only add a way to file one course as two.
-    card.appendChild(mkField('Course name', 'course-name', d.name, 'text'));
+    const nameField = mkField('Course name', 'course-name', d.name, 'text');
+    const nameInput = nameField.querySelector('input');
+    nameInput.placeholder = 'Needed to save';
+    nameInput.oninput = () => { d.name = nameInput.value; saveDraft(); };
+    card.appendChild(nameField);
 
     if(scanUI.warnings.length){
       const warn = document.createElement('div');
       warn.className = 'scan-warn';
       warn.innerHTML = '<strong>Check these:</strong><br>' +
-        scanUI.warnings.map(w => '· ' + w).join('<br>');
+        scanUI.warnings.map(w => '· ' + esc(w)).join('<br>');
       card.appendChild(warn);
     }
 
@@ -1103,7 +1321,7 @@ function renderCourseCard(){
         inp.type = 'number'; inp.min = '1'; inp.max = '18';
         inp.inputMode = 'numeric';
         inp.value = d.si[i] || '';
-        inp.oninput = () => { d.si[i] = Number(inp.value) || 0; refreshSI(); };
+        inp.oninput = () => { d.si[i] = Number(inp.value) || 0; refreshSI(); saveDraft(); };
         inputs[i] = inp;
         cell.appendChild(inp);
         grid.appendChild(cell);
@@ -1114,13 +1332,14 @@ function renderCourseCard(){
     card.appendChild(legend);
     refreshSI();
 
-    const saveBtn = document.createElement('button');
-    saveBtn.className = 'btn-primary';
-    saveBtn.textContent = 'Use this course';
-    saveBtn.onclick = () => {
-      const nameEl = document.getElementById('course-name');
+    // Saves on this phone first, then shares, so a dead network never delays or
+    // blocks getting on with the match.
+    const commit = (use) => {
+      const name = d.name.trim();
+      // Two nameless courses would share one key and overwrite each other.
+      if(!name){ nameInput.focus(); return; }
       const course = {
-        name: (nameEl && nameEl.value.trim()) || 'Unnamed course',
+        name,
         si: d.si.slice(),
         par: d.par.slice(),
         // Keep the row not in use so it can be switched to later without a
@@ -1128,24 +1347,35 @@ function renderCourseCard(){
         // one now worth holding on to.
         ladiesSi: d.ladiesSi ? (d.usingLadies ? d.mensSi.slice() : d.ladiesSi.slice()) : null
       };
-      state.course = course;
       rememberCourse(course);
-      applyCourseStrokes();
-      scanUI = { busy:false, error:'', warnings:[], draft:null, editing:false };
+      if(use){
+        state.course = course;
+        applyCourseStrokes();
+      }
+      scanUI = idleScan();
       save(); render();
-      // After the local save and render, so a dead network never delays or
-      // blocks getting on with the match.
-      pushSharedCourse(course);
+      syncCourses(true);
     };
+
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'btn-primary';
+    saveBtn.textContent = 'Use this course';
+    saveBtn.onclick = () => commit(true);
     card.appendChild(saveBtn);
+
+    // For scanning a card at home, or one from a course played another day.
+    if(!state.course){
+      const keep = document.createElement('button');
+      keep.className = 'btn-secondary';
+      keep.textContent = 'Save to the list without using it';
+      keep.onclick = () => commit(false);
+      card.appendChild(keep);
+    }
 
     const cancel = document.createElement('button');
     cancel.className = 'btn-secondary';
     cancel.textContent = 'Cancel';
-    cancel.onclick = () => {
-      scanUI = { busy:false, error:'', warnings:[], draft:null, editing:false };
-      render();
-    };
+    cancel.onclick = () => { scanUI = idleScan(); render(); };
     card.appendChild(cancel);
     return card;
   }
@@ -1176,7 +1406,7 @@ function renderCourseCard(){
     };
     group('Built in', courses.filter(c => c.builtin));
     group('Shared', courses.filter(c => c.shared));
-    group('Edited by you', courses.filter(c => !c.builtin && !c.shared));
+    group('On this phone', courses.filter(c => !c.builtin && !c.shared));
 
     sel.onchange = () => {
       const c = courses.find(x => courseKey(x) === sel.value);
@@ -1192,26 +1422,29 @@ function renderCourseCard(){
 
   // One quiet line, and only when there is something to say. A working sync is
   // the expected case and does not need announcing.
-  if(sharedState.status === 'syncing' || sharedState.status === 'offline'){
+  const waiting = pendingCourses().map(c => c.name).join(', ');
+  const syncText = {
+    syncing: 'Checking for shared courses…',
+    offline: 'Could not reach the shared list, so this shows the courses saved on this phone.' +
+      (waiting ? ' Waiting to share: ' + waiting + '. That happens by itself once you have signal.' : ''),
+    locked: 'Waiting to share: ' + waiting + '. Sharing needs your group code.'
+  }[sharedState.status] || sharedState.error;
+  if(syncText){
     const sync = document.createElement('div');
     sync.className = 'scan-note';
-    sync.textContent = sharedState.status === 'syncing'
-      ? 'Checking for shared courses…'
-      : 'Offline — showing the courses saved on this device. Anything you add will need sharing again when you have signal.';
+    sync.textContent = syncText;
+    if(sharedState.status === 'locked'){
+      const b = document.createElement('button');
+      b.className = 'link-btn';
+      b.textContent = 'Enter code';
+      b.onclick = () => syncCourses(true);
+      sync.appendChild(b);
+    }
     card.appendChild(sync);
   }
 
   card.appendChild(document.createElement('h3')).textContent =
     courses.length ? 'Or add a course' : 'Load a course';
-
-  const fileInput = document.createElement('input');
-  fileInput.type = 'file';
-  fileInput.accept = 'image/*';
-  // Opens the camera directly on a phone, which is where this gets used.
-  fileInput.capture = 'environment';
-  fileInput.style.display = 'none';
-  fileInput.onchange = () => { if(fileInput.files[0]) scanScorecard(fileInput.files[0]); };
-  card.appendChild(fileInput);
 
   const row = document.createElement('div');
   row.className = 'scan-row';
@@ -1238,15 +1471,39 @@ function renderCourseCard(){
   note.className = 'scan-note' + (scanUI.error ? ' err' : '');
   note.textContent = scanUI.error
     ? scanUI.error
-    : 'Photograph the scorecard so the handicap row is readable. The course is saved on this device for next time. Without a course, strokes are assigned by hand.';
+    : 'Photograph the scorecard so the handicap row is readable. Scanning needs a signal. Once saved, the course is kept for good and shared with everyone. Without a course, strokes are assigned by hand.';
   card.appendChild(note);
 
   return card;
 }
 
+// Copy the form into `state` on every change. Anything that repaints the page
+// (picking a course, switching player count) redraws the form from `state`, so
+// whatever is not there yet would be lost.
+function readSetupForm(){
+  const el = id => document.getElementById(id);
+  const num = id => Number(el(id).value) || 0;
+  state.players.forEach((p, i) => {
+    p.name = el('p-name-'+i).value;
+    p.handicap = num('p-hcp-'+i);
+  });
+  if(state.numPlayers===4){
+    state.teamNameA = el('team-name-a').value;
+    state.teamNameB = el('team-name-b').value;
+  }
+  state.pressThreshold = num('setup-thresh');
+  state.pressOnOverall = el('setup-overallpress').checked;
+  state.stakeFront = num('setup-front');
+  state.stakeBack = num('setup-back');
+  state.stake18 = num('setup-18');
+  state.stakePress = num('setup-press');
+}
+
 function renderSetup(){
   const card = document.createElement('div');
   card.className = 'card';
+  const midRound = hasScores();
+  card.oninput = card.onchange = () => { readSetupForm(); save(); };
   card.innerHTML = '<h2>Set up the match</h2>';
 
   // player count
@@ -1256,6 +1513,8 @@ function renderSetup(){
     const b = document.createElement('button');
     b.textContent = n===2 ? '2 Players' : '4 Players (Teams)';
     if(state.numPlayers===n) b.classList.add('active');
+    // Changing sides mid-round would drop scores or make opponents teammates.
+    b.disabled = midRound;
     b.onclick = () => {
       state.numPlayers = n;
       resizePlayerArrays();
@@ -1264,6 +1523,13 @@ function renderSetup(){
     seg.appendChild(b);
   });
   card.appendChild(seg);
+  if(midRound){
+    const note = document.createElement('div');
+    note.className = 'checkline';
+    note.style.margin = '-6px 0 14px';
+    note.textContent = 'Your scores are kept. Changes here recalculate every bet. To change the number of players, start a new match.';
+    card.appendChild(note);
+  }
 
   if(state.numPlayers===2){
     const row2 = document.createElement('div');
@@ -1356,26 +1622,12 @@ function renderSetup(){
 
   const btn = document.createElement('button');
   btn.className = 'btn-primary';
-  btn.textContent = 'Continue';
+  btn.textContent = midRound ? 'Back to match' : 'Continue';
   btn.onclick = () => {
-    // gather names/handicaps
-    for(let i=0;i<state.numPlayers;i++){
-      const nameEl = document.getElementById('p-name-'+i);
-      const hcpEl = document.getElementById('p-hcp-'+i);
-      state.players[i] = state.players[i] || {name:'Player '+(i+1), handicap:0};
-      state.players[i].name = (nameEl && nameEl.value.trim()) || ('Player '+(i+1));
-      state.players[i].handicap = hcpEl ? (Number(hcpEl.value)||0) : 0;
-    }
-    if(state.numPlayers===4){
-      state.teamNameA = document.getElementById('team-name-a').value.trim() || 'Team A';
-      state.teamNameB = document.getElementById('team-name-b').value.trim() || 'Team B';
-    }
-    state.pressThreshold = Number(document.getElementById('setup-thresh').value);
-    state.pressOnOverall = document.getElementById('setup-overallpress').checked;
-    state.stakeFront = Number(document.getElementById('setup-front').value) || 0;
-    state.stakeBack = Number(document.getElementById('setup-back').value) || 0;
-    state.stake18 = Number(document.getElementById('setup-18').value) || 0;
-    state.stakePress = Number(document.getElementById('setup-press').value) || 0;
+    readSetupForm();
+    state.players.forEach((p, i) => { p.name = p.name.trim() || ('Player '+(i+1)); });
+    state.teamNameA = state.teamNameA.trim() || 'Team A';
+    state.teamNameB = state.teamNameB.trim() || 'Team B';
 
     resizePlayerArrays();
 
@@ -1384,8 +1636,16 @@ function renderSetup(){
     // With a scanned card the allocation is decided, not guessed, so the manual
     // assign-strokes step has nothing left to ask and is skipped.
     const auto = applyCourseStrokes();
-    state.stage = (anyPops && !auto) ? 'strokes' : 'match';
-    save(); render();
+    if(!auto){
+      // Strokes set by hand for someone who no longer gets any would otherwise
+      // keep counting, with no screen left that shows them.
+      pops.forEach((p, i) => { if(p <= 0) state.strokes[i] = Array(18).fill(0); });
+    }
+    // Mid-round, only go back through stroke assignment if the change made the
+    // existing assignment wrong.
+    const assigned = midRound && pops.every((p, i) =>
+      state.strokes[i].reduce((a, v) => a + (Number(v) || 0), 0) === Math.max(0, p));
+    goToStage((anyPops && !auto && !assigned) ? 'strokes' : 'match');
   };
   card.appendChild(btn);
   return card;
@@ -1403,7 +1663,7 @@ function renderStrokes(){
   explain.className = 'checkline';
   explain.style.marginBottom = '14px';
   explain.innerHTML = state.course
-    ? 'The low handicap plays scratch. \u201c' + (state.course.name || 'This course') + '\u201d is loaded but its stroke index is incomplete, so tap the holes where each player gets a stroke. Fill in the missing indexes under Course and this becomes automatic.'
+    ? 'The low handicap plays scratch. \u201c' + esc(state.course.name || 'This course') + '\u201d is loaded but its stroke index is incomplete, so tap the holes where each player gets a stroke. Fill in the missing indexes under Course and this becomes automatic.'
     : 'The low handicap plays scratch. Since no course is loaded, tap the holes where each player below gets a stroke \u2014 use whatever the group\u2019s stroke index says, or just spread them out. Scan a scorecard on the setup screen to have this filled in for you.';
   card.appendChild(explain);
 
@@ -1416,7 +1676,7 @@ function renderStrokes(){
     const head = document.createElement('div');
     head.className = 'sp-head';
     const assigned = state.strokes[idx].reduce((a,v)=>a+(Number(v)||0), 0);
-    head.innerHTML = '<span class="sp-name">'+p.name+'</span>'+
+    head.innerHTML = '<span class="sp-name">'+esc(p.name)+'</span>'+
       '<span class="sp-count '+(assigned===pop?'match':'')+'">'+assigned+' / '+pop+' pops assigned</span>';
     block.appendChild(head);
 
@@ -1452,14 +1712,14 @@ function renderStrokes(){
 
   const btn = document.createElement('button');
   btn.className = 'btn-primary';
-  btn.textContent = 'Start match';
-  btn.onclick = () => { state.stage = 'match'; save(); render(); };
+  btn.textContent = hasScores() ? 'Back to match' : 'Start match';
+  btn.onclick = () => goToStage('match');
   card.appendChild(btn);
 
   const back = document.createElement('button');
   back.className = 'btn-secondary';
   back.textContent = '\u2039 Back to setup';
-  back.onclick = () => { state.stage = 'setup'; save(); render(); };
+  back.onclick = () => goToStage('setup');
   card.appendChild(back);
 
   return card;
@@ -1477,6 +1737,27 @@ function holeToggle(playerIdx, hole){
     save(); render();
   };
   return d;
+}
+
+/* ---------- Match: holes without a score ---------- */
+
+function renderGapNote(){
+  const gaps = missingHoles();
+  if(!gaps.length) return null;
+  const note = document.createElement('div');
+  note.className = 'scan-warn gap-note';
+  note.textContent = (gaps.length === 1
+    ? 'Hole ' + gaps[0] + ' is missing a score.'
+    : 'Holes ' + gaps.join(', ') + ' are missing scores.') +
+    ' Bets stop counting at a missing hole until it is filled in. ';
+  if(state.stage !== 'match' || state.currentHole !== gaps[0]){
+    const b = document.createElement('button');
+    b.className = 'link-btn';
+    b.textContent = 'Go to hole ' + gaps[0];
+    b.onclick = () => goToHole(gaps[0]);
+    note.appendChild(b);
+  }
+  return note;
 }
 
 /* ---------- Match: status board ---------- */
@@ -1525,6 +1806,7 @@ function renderBoard(){
 
 function renderHoleEntry(){
   const wrap = document.createElement('div');
+  wrap.id = 'hole-entry';
   const hole = state.currentHole;
 
   const nav = document.createElement('div');
@@ -1555,6 +1837,21 @@ function renderHoleEntry(){
   nav.appendChild(prevBtn); nav.appendChild(title); nav.appendChild(nextBtn);
   wrap.appendChild(nav);
 
+  const gaps = missingHoles();
+  const picker = document.createElement('div');
+  picker.className = 'hole-picker';
+  for(let h=1; h<=18; h++){
+    const b = document.createElement('button');
+    b.textContent = h;
+    b.setAttribute('aria-label', 'Go to hole ' + h);
+    if(sideWinner(h) !== null) b.classList.add('done');
+    if(gaps.includes(h)) b.classList.add('missing');
+    if(h === hole) b.classList.add('cur');
+    b.onclick = () => { state.currentHole = h; save(); render(); };
+    picker.appendChild(b);
+  }
+  wrap.appendChild(picker);
+
   const entry = document.createElement('div');
   entry.className = 'sides-entry';
   entry.appendChild(sideColumn('A', hole));
@@ -1568,7 +1865,30 @@ function renderHoleEntry(){
   else if(w==='B') result.textContent = sideLabel('B') + ' win the hole';
   else if(w==='H') result.textContent = 'Hole halved';
   else result.textContent = 'Enter scores to settle the hole';
+  // The steppers cannot get back to blank, so a tap on the wrong hole needs a
+  // way out.
+  const scores = state.holes[hole-1].scores;
+  if(scores.some(v => v != null)){
+    const clear = document.createElement('button');
+    clear.className = 'link-btn';
+    clear.style.marginLeft = '10px';
+    clear.textContent = 'Clear hole';
+    clear.onclick = () => { scores.fill(null); save(); render(); };
+    result.appendChild(clear);
+  }
   wrap.appendChild(result);
+
+  // Offered rather than automatic: the last score entered is often still being
+  // corrected. On 18 it shows even when holes are missing, for a round cut short.
+  const complete = roundComplete();
+  if(complete || hole === 18){
+    const done = document.createElement('button');
+    done.className = complete ? 'btn-primary' : 'btn-secondary';
+    done.style.margin = '0 0 18px';
+    done.textContent = complete ? 'See final results' : 'See results so far';
+    done.onclick = () => goToStage('final');
+    wrap.appendChild(done);
+  }
 
   return wrap;
 }
@@ -1604,7 +1924,7 @@ function scoreBox(playerIdx, hole){
   const hasPop = state.strokes[playerIdx] && state.strokes[playerIdx][hole-1];
   const label = document.createElement('div');
   label.className = 'pname';
-  label.innerHTML = p.name + (hasPop ? '<span class="pop-dot" title="stroke on this hole"></span>' : '');
+  label.innerHTML = esc(p.name) + (hasPop ? '<span class="pop-dot" title="stroke on this hole"></span>' : '');
   box.appendChild(label);
 
   const stepper = document.createElement('div');
@@ -1651,21 +1971,29 @@ function scoreBox(playerIdx, hole){
 
 /* ---------- Match: full scorecard grid ---------- */
 
+function jumpFromGrid(e){
+  const cell = e.target.closest('[data-hole]');
+  if(cell) goToHole(Number(cell.dataset.hole));
+}
+
 function renderGrid(){
   const wrap = document.createElement('div');
   wrap.className = 'grid-wrap';
+  wrap.id = 'grid-wrap';
+  // Tap any column to correct that hole.
+  wrap.onclick = jumpFromGrid;
   const table = document.createElement('table');
   table.className = 'grid';
 
   const headRow = document.createElement('tr');
   headRow.innerHTML = '<th style="text-align:left;padding-left:8px;">Player</th>' +
-    Array.from({length:18},(_,i)=>'<th>'+(i+1)+'</th>').join('');
+    Array.from({length:18},(_,i)=>'<th data-hole="'+(i+1)+'">'+(i+1)+'</th>').join('');
   table.appendChild(headRow);
 
   state.players.forEach((p, idx) => {
     const side = state.numPlayers===2 ? (idx===0?'A':'B') : (idx<2?'A':'B');
     const tr = document.createElement('tr');
-    let cells = '<td class="label">'+p.name+'</td>';
+    let cells = '<td class="label">'+esc(p.name)+'</td>';
     for(let h=1; h<=18; h++){
       const rec = state.holes[h-1];
       const v = rec.scores[idx]==null ? '' : rec.scores[idx];
@@ -1673,7 +2001,7 @@ function renderGrid(){
       const cp = countedPlayer(side, h);
       if(cp===idx) cls += ' counted';
       if(state.strokes[idx] && state.strokes[idx][h-1]) cls += ' pop';
-      cells += '<td class="'+cls.trim()+'">'+v+'</td>';
+      cells += '<td data-hole="'+h+'" class="'+cls.trim()+'">'+v+'</td>';
     }
     tr.innerHTML = cells;
     table.appendChild(tr);
@@ -1685,8 +2013,8 @@ function renderGrid(){
   note.className = 'foot-note';
   note.style.marginTop = '8px';
   note.textContent = state.numPlayers===4
-    ? 'Bold green = that player\u2019s net score counted for their team\u2019s best ball. Gold dot = stroke hole.'
-    : 'Gold dot = stroke hole.';
+    ? 'Bold green = that player\u2019s net score counted for their team\u2019s best ball. Gold dot = stroke hole. Tap a hole to correct it.'
+    : 'Gold dot = stroke hole. Tap a hole to correct it.';
   wrap.appendChild(note);
 
   return wrap;
@@ -1694,43 +2022,24 @@ function renderGrid(){
 
 /* ---------- Match: money summary ---------- */
 
+function resultText(thread, result){
+  if(!result) return 'in progress';
+  if(result.tie) return 'push';
+  return sideLabel(thread.diff > 0 ? 'A' : 'B') + ' +' + money(result.a);
+}
+
 function renderSummary(){
-  const { front, back, overall } = buildAllThreads();
+  const { lines, totalA, totalB, anySettled } = settleAll();
   const card = document.createElement('div');
   card.className = 'card';
   card.innerHTML = '<h2>Money summary</h2>';
 
-  let totalA = 0, totalB = 0;
-  let anySettled = false;
-
-  const addLines = (mainThread, stake, label) => {
-    const flat = flatten(mainThread);
-    flat.forEach(({thread, depth}) => {
-      const s = settle(thread, depth===0 ? stake : state.stakePress);
-      const line = document.createElement('div');
-      line.className = 'summary-line';
-      const nameSpan = depth===0
-        ? label
-        : ('&nbsp;&nbsp;\u21b3 Press ' + thread.start + '\u2013' + thread.end);
-      let valText;
-      if(!s){
-        valText = 'in progress';
-      } else if(s.tie){
-        valText = 'push';
-      } else {
-        anySettled = true;
-        totalA += s.a; totalB += s.b;
-        const winner = s.a>0 ? sideLabel('A') : sideLabel('B');
-        valText = winner + ' +$' + Math.abs(s.a);
-      }
-      line.innerHTML = '<span>'+nameSpan+'</span><span>'+valText+'</span>';
-      card.appendChild(line);
-    });
-  };
-
-  addLines(front, state.stakeFront, 'Front 9');
-  addLines(back, state.stakeBack, 'Back 9');
-  addLines(overall, state.stake18, 'Overall 18');
+  lines.forEach(({ label, depth, thread, result }) => {
+    const line = document.createElement('div');
+    line.className = 'summary-line';
+    line.innerHTML = '<span>'+(depth ? '&nbsp;&nbsp;\u21b3 ' : '')+label+'</span><span>'+esc(resultText(thread, result))+'</span>';
+    card.appendChild(line);
+  });
 
   const total = document.createElement('div');
   total.className = 'summary-total';
@@ -1738,9 +2047,9 @@ function renderSummary(){
     if(totalA === totalB){
       total.innerHTML = '<span>Net</span><span>All square</span>';
     } else if(totalA > totalB){
-      total.innerHTML = '<span>Net</span><span>'+sideLabel('A')+' +$'+(totalA)+'</span>';
+      total.innerHTML = '<span>Net</span><span>'+esc(sideLabel('A'))+' +'+money(totalA)+'</span>';
     } else {
-      total.innerHTML = '<span>Net</span><span>'+sideLabel('B')+' +$'+(totalB)+'</span>';
+      total.innerHTML = '<span>Net</span><span>'+esc(sideLabel('B'))+' +'+money(totalB)+'</span>';
     }
   } else {
     total.innerHTML = '<span>Net</span><span>\u2014</span>';
@@ -1758,9 +2067,178 @@ function renderSummary(){
   return card;
 }
 
+/* ---------- Final screen ---------- */
+
+function finalHeadline(){
+  const { totalA, anySettled, overall } = settleAll();
+  if(totalA !== 0) return sideLabel(totalA > 0 ? 'A' : 'B') + (roundComplete() ? ' wins ' : ' leads by ') + money(totalA);
+  // Bets that cancelled out are all square; a match played for nothing still
+  // has a winner.
+  const forMoney = state.stakeFront || state.stakeBack || state.stake18 || state.stakePress;
+  if(!anySettled && !roundComplete()) return 'No bets settled yet';
+  if(forMoney || overall.diff === 0) return 'All square';
+  return sideLabel(overall.diff > 0 ? 'A' : 'B') + ' wins ' + Math.abs(overall.diff) + ' up';
+}
+
+function finalWhere(){
+  const day = new Date(state.playedOn || Date.now())
+    .toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' });
+  return (state.course ? state.course.name + ' \u00b7 ' : '') + day;
+}
+
+// Sum of fn(hole) over a stretch, or null if any hole has nothing to add.
+function sumHoles(from, to, fn){
+  let total = 0;
+  for(let h=from; h<=to; h++){
+    const v = fn(h);
+    if(v == null) return null;
+    total += v;
+  }
+  return total;
+}
+const grossOf = i => h => state.holes[h-1].scores[i];
+const netOf = i => h => netScore(i, h);
+
+function betStatus(thread){
+  if(thread.playedTo < thread.start) return 'not started';
+  return thread.diff === 0 ? 'all square'
+    : sideLabel(thread.diff > 0 ? 'A' : 'B') + ' ' + Math.abs(thread.diff) + ' up';
+}
+function betMoney(result){
+  return !result ? 'unfinished' : result.tie ? 'push' : '+' + money(result.a);
+}
+
+function finalText(){
+  const out = ['Nassau \u00b7 ' + finalWhere(), finalHeadline(), ''];
+  settleAll().lines.forEach(({ label, depth, thread, result }) => {
+    out.push((depth ? '  ' : '') + label + ': ' + betStatus(thread) + ' (' + betMoney(result) + ')');
+  });
+  out.push('');
+  state.players.forEach((p, i) => {
+    const gross = sumHoles(1, 18, grossOf(i));
+    out.push(p.name + ': ' + (gross == null ? 'incomplete card' : gross + ' (net ' + sumHoles(1, 18, netOf(i)) + ')'));
+  });
+  return out.join('\n');
+}
+
+async function shareResults(btn){
+  const text = finalText();
+  if(navigator.share){
+    try{ await navigator.share({ text }); return; }
+    catch(e){ if(e.name === 'AbortError') return; } // they closed the share sheet
+  }
+  try{
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied. Paste it anywhere.';
+  }catch(e){
+    btn.textContent = 'Sharing is not available in this browser';
+  }
+}
+
+function renderNine(from, to, totalLabel){
+  const table = document.createElement('table');
+  table.className = 'grid nine';
+  const holes = Array.from({length:to-from+1}, (_, i) => from+i);
+  let html = '<tr><th>Hole</th>' + holes.map(h => '<th data-hole="'+h+'">'+h+'</th>').join('') +
+    '<th>'+totalLabel+'</th></tr>';
+  if(state.course && state.course.par.every(v => v >= 3)){
+    html += '<tr><td class="label">Par</td>' + holes.map(h => '<td>'+state.course.par[h-1]+'</td>').join('') +
+      '<td>'+sumHoles(from, to, h => state.course.par[h-1])+'</td></tr>';
+  }
+  state.players.forEach((p, i) => {
+    const side = sidePlayerIdxs('A').includes(i) ? 'A' : 'B';
+    const total = sumHoles(from, to, grossOf(i));
+    html += '<tr><td class="label">'+esc(p.name)+'</td>' + holes.map(h => {
+      const v = grossOf(i)(h);
+      const cls = [];
+      // Shading marks the score that won the hole.
+      if(sideWinner(h) === side && countedPlayer(side, h) === i) cls.push('counted');
+      if(state.strokes[i][h-1]) cls.push('pop');
+      return '<td data-hole="'+h+'" class="'+cls.join(' ')+'">'+(v == null ? '' : v)+'</td>';
+    }).join('') + '<td><strong>'+(total == null ? '\u2013' : total)+'</strong></td></tr>';
+  });
+  table.innerHTML = html;
+  return table;
+}
+
+function renderFinal(){
+  const parts = [];
+  const add = (cls, html) => {
+    const el = document.createElement('div');
+    el.className = cls;
+    if(html) el.innerHTML = html;
+    parts.push(el);
+    return el;
+  };
+
+  const gaps = renderGapNote();
+  if(gaps) parts.push(gaps);
+
+  let a = 0, b = 0, halved = 0;
+  for(let h=1; h<=18; h++){
+    const w = sideWinner(h);
+    if(w === 'A') a++; else if(w === 'B') b++; else if(w === 'H') halved++;
+  }
+  add('card final-head',
+    '<div class="fh-where">'+esc(finalWhere())+'</div>' +
+    '<div class="fh-result">'+esc(finalHeadline())+'</div>' +
+    '<div class="fh-holes">Holes won: '+esc(sideLabel('A'))+' '+a+', '+esc(sideLabel('B'))+' '+b+', halved '+halved+'</div>');
+
+  const bets = add('card', '<h2>Bets</h2>');
+  settleAll().lines.forEach(({ label, depth, thread, result }) => {
+    const line = document.createElement('div');
+    line.className = 'bet-line' + (depth ? ' press' : '');
+    line.innerHTML = '<span class="bl-name">'+label+'</span><span class="bl-val">'+esc(betStatus(thread))+
+      '<small>'+betMoney(result)+'</small></span>';
+    bets.appendChild(line);
+  });
+  if(state.numPlayers===4){
+    const note = document.createElement('div');
+    note.className = 'foot-note';
+    note.style.marginTop = '10px';
+    note.textContent = 'Amounts are per team.';
+    bets.appendChild(note);
+  }
+
+  const card = add('card', '<h2>Scorecard</h2>');
+  card.onclick = jumpFromGrid;
+  card.appendChild(renderNine(1, 9, 'Out'));
+  card.appendChild(renderNine(10, 18, 'In'));
+  state.players.forEach((p, i) => {
+    const gross = sumHoles(1, 18, grossOf(i));
+    const line = document.createElement('div');
+    line.className = 'bet-line';
+    line.innerHTML = '<span class="bl-name">'+esc(p.name)+'</span><span class="bl-val">'+
+      (gross == null ? 'incomplete' : gross + '<small>net '+sumHoles(1, 18, netOf(i))+'</small>')+'</span>';
+    card.appendChild(line);
+  });
+  const hint = document.createElement('div');
+  hint.className = 'foot-note';
+  hint.style.marginTop = '10px';
+  hint.textContent = 'Shaded = won the hole. Gold dot = stroke hole. Tap a hole to correct it.';
+  card.appendChild(hint);
+
+  const button = (cls, text, onclick) => {
+    const el = document.createElement('button');
+    el.className = cls;
+    el.textContent = text;
+    el.onclick = () => onclick(el);
+    parts.push(el);
+  };
+  button('btn-primary', 'Share results', shareResults);
+  button('btn-secondary', 'Back to scoring', () => goToStage('match'));
+  return parts;
+}
+
 render();
-// Pull the shared list once on load; the picker repaints when it lands.
-fetchSharedCourses();
+syncCourses();
+// Send anything saved without signal as soon as there is some.
+window.addEventListener('online', () => syncCourses());
+document.addEventListener('visibilitychange', () => {
+  if(!document.hidden && pendingCourses().length) syncCourses();
+});
+// Keeps a copy of the app on the phone so it opens with no signal.
+if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 </script>
 </body>
 </html>

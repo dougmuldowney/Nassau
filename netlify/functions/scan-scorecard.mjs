@@ -1,4 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { getStore } from "@netlify/blobs";
+import { STORE, archiveScan } from "../lib/course-store.mjs";
+import { withGroupCode } from "../lib/access.mjs";
 
 // The stroke index ("handicap") row is the whole point of the scan: it decides
 // which holes every player gets a pop on, and a wrong value silently skews the
@@ -93,7 +96,7 @@ Use 0 for any value you genuinely cannot read, and add a warning naming the
 hole. Never invent a digit to complete the 1-18 set -- a flagged gap the user
 fixes by hand is far better than a confident wrong number.`;
 
-export default async (req) => {
+async function handler(req) {
   if (req.method !== "POST") {
     return Response.json({ error: "POST only" }, { status: 405 });
   }
@@ -195,13 +198,17 @@ export default async (req) => {
       }
     }
 
-    return Response.json({
-      courseName: data.courseName || "",
-      holes,
-      ladiesSi,
-      siComplete,
-      warnings
-    });
+    const result = { courseName: data.courseName || "", holes, ladiesSi, siComplete, warnings };
+
+    // Every scan is kept, including one that is never reviewed. Failing to file
+    // it must not cost the user the read they are waiting for.
+    try {
+      await archiveScan(getStore({ name: STORE, consistency: "strong" }), result);
+    } catch (e) {
+      console.error("Could not archive scan:", e);
+    }
+
+    return Response.json(result);
   } catch (err) {
     const status = err?.status || 500;
     return Response.json(
@@ -209,4 +216,6 @@ export default async (req) => {
       { status: status >= 400 && status < 600 ? status : 500 }
     );
   }
-};
+}
+
+export default withGroupCode(handler);
