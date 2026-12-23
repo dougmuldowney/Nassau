@@ -18,7 +18,11 @@
   # compares against a clean checkout, exits 0, and silently skips a deploy that
   # needed to run. rev-parse also catches a stale ref after a force-push. Both
   # cases exit non-zero here and fall through to deploying.
-  ignore = "git rev-parse --verify $CACHED_COMMIT_REF >/dev/null 2>&1 && git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':(exclude).claude' ':(exclude)docs' ':(exclude)scripts' ':(exclude)tests' ':(exclude)*.md'"
+  #
+  # Building the same commit again is always deliberate: a manual redeploy, often
+  # to pick up a changed environment variable. There is no diff to find, so
+  # without the first test Netlify would cancel it.
+  ignore = "test x$CACHED_COMMIT_REF != x$COMMIT_REF && git rev-parse --verify $CACHED_COMMIT_REF >/dev/null 2>&1 && git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':(exclude).claude' ':(exclude)docs' ':(exclude)scripts' ':(exclude)tests' ':(exclude)*.md'"
 
 # No timeout setting here on purpose: Netlify's synchronous function limit is a
 # fixed 60s and is not configurable, so an earlier `timeout = 60` in this block
