@@ -67,6 +67,26 @@ test("a deleted course is hidden, kept, and can come back", async () => {
   assert.deepEqual(await names(), ["Sahalee"]);
 });
 
+test("names that differ only in punctuation are one course, and neither copy is lost", async () => {
+  await store.setJSON(CATALOG, { courses: [
+    { ...course("Pronghorn Club - Nicklaus Course"), updatedAt: 5 },
+    { ...course("Pronghorn Club \u2013 Nicklaus  Course", { si: down }), updatedAt: 9 }
+  ] });
+  assert.equal((await names()).length, 1);
+  assert.deepEqual((await listCourses(store))[0].si, down, "newest wins");
+  await saveCourse(store, course("Other"));
+  assert.equal((await store.get(CATALOG, { type: "json" })).courses.length, 2);
+  const kept = await Promise.all((await keys("history/pronghorn")).map((k) => store.get(k, { type: "json" })));
+  assert.deepEqual(kept.map((c) => c.si), [up]);
+});
+
+test("a rename replaces the old name, unless the old one was edited since", async () => {
+  await saveCourse(store, course("Prong", { savedAt: 1000 }));
+  await saveCourse(store, course("Edited", { savedAt: 3000 }));
+  await saveCourse(store, course("Pronghorn", { savedAt: 2000, replaces: ["prong", "edited", "pronghorn"] }));
+  assert.deepEqual(await names(), ["Edited", "Pronghorn"]);
+});
+
 test("a save that loses the race is redone on top of the winner", async () => {
   await saveCourse(store, course("First"));
   let raced = false;

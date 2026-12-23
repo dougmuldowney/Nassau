@@ -526,8 +526,11 @@ function saveCourses(list){
 // The tee is deliberately not part of this. Stroke index is a property of the
 // course, not of where you tee off, so keying on it would file one course as
 // several -- identical data duplicated across the shared list.
+// Punctuation and spacing are ignored: one scan reads a hyphen where the next
+// reads a long dash, and the two names look identical in the list.
 function courseKey(c){
-  return (c.name||'').trim().toLowerCase();
+  const name = (c.name||'').normalize('NFKC').toLowerCase().trim();
+  return name.replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || name;
 }
 // What the picker shows. Between your copy of a course and the shared one, the
 // more recent edit wins, so a correction someone else makes reaches you even if
@@ -546,7 +549,16 @@ function allCourses(){
     const prev = byKey.get(k);
     if(!prev || (c.savedAt || 0) >= (prev.savedAt || 0)) byKey.set(k, c);
   });
-  const shared = loadSharedCache()
+  const cached = loadSharedCache();
+  // A copy that was shared and is no longer on the shared list was deleted or
+  // renamed by someone, so stop showing it here too.
+  const sharedKeys = new Set(cached.map(courseKey));
+  byKey.forEach((c, k) => { if(c.synced && !sharedKeys.has(k)) byKey.delete(k); });
+  // Old names of courses renamed here but not sent yet.
+  const renamed = new Set();
+  byKey.forEach(c => { if(!c.synced) (c.replaces || []).forEach(k => renamed.add(k)); });
+  const shared = cached
+    .filter(c => !renamed.has(courseKey(c)))
     .filter(c => {
       const own = byKey.get(courseKey(c));
       return !own || (own.savedAt || 0) <= (c.updatedAt || 0);
@@ -562,12 +574,23 @@ function allCourses(){
   return builtins.concat(shared, mine)
     .sort((a,b)=>(a.name||'').localeCompare(b.name||''));
 }
-function rememberCourse(course){
-  const list = loadCourses();
+// `was` is the course this one is a new name for, if any. The old key travels
+// with the entry until it is sent, so a rename made with no signal still
+// replaces the old name on the shared list, however many renames deep.
+function rememberCourse(course, was){
   const key = courseKey(course);
+  const wasKey = was ? courseKey(was) : key;
+  const replaces = new Set(wasKey === key ? [] : [wasKey]);
+  loadCourses().forEach(c => {
+    const k = courseKey(c);
+    if((k === key || k === wasKey) && !c.synced) (c.replaces || []).forEach(r => replaces.add(r));
+  });
+  replaces.delete(key);
+  const list = loadCourses().filter(c => wasKey === key || courseKey(c) !== wasKey);
   const at = list.findIndex(c => courseKey(c) === key);
   const entry = { name:course.name, si:course.si.slice(), par:course.par.slice(),
-                  ladiesSi: course.ladiesSi ? course.ladiesSi.slice() : null, savedAt: Date.now(), synced:false };
+                  ladiesSi: course.ladiesSi ? course.ladiesSi.slice() : null, savedAt: Date.now(), synced:false,
+                  replaces: [...replaces] };
   if(at >= 0) list[at] = entry; else list.push(entry);
   list.sort((a,b)=> (a.name||'').localeCompare(b.name||''));
   saveCourses(list);
@@ -657,7 +680,7 @@ async function syncCourses(interactive){
     for(const c of pendingCourses()){
       try{
         await sendCourses('POST', { course:c }, interactive);
-        markCourse(c, { synced:true });
+        markCourse(c, { synced:true, replaces:[] });
       }catch(err){
         // 400 means this course will never be accepted as it stands. Set it
         // aside so it cannot block the others; saving it again clears the mark.
@@ -686,12 +709,12 @@ async function deleteSharedCourse(key){
   refreshCourseCard();
 }
 
-// True when this course exists in the user's own saved list, as opposed to
-// being one of the built-ins. Only these can be deleted.
+// True when this course is on this phone's list or the shared one, as opposed
+// to being only a built-in. Only these can be deleted.
 function isSavedCourse(course){
   if(!course) return false;
   const key = courseKey(course);
-  return loadCourses().some(c => courseKey(c) === key);
+  return loadCourses().concat(loadSharedCache()).some(c => courseKey(c) === key);
 }
 // A course is only usable for automatic allocation when its stroke indexes are
 // a true 1-18 ranking; anything less and we fall back to manual toggles.
@@ -1201,7 +1224,8 @@ function renderCourseCard(){
                        // mensSi is the row as stored, whichever it is.
                        mensSi:state.course.si.slice(),
                        ladiesSi:state.course.ladiesSi ? state.course.ladiesSi.slice() : null,
-                       usingLadies:false };
+                       usingLadies:false,
+                       was:{ name:state.course.name, si:state.course.si, ladiesSi:state.course.ladiesSi } };
       scanUI.editing = true; scanUI.error=''; scanUI.warnings=[];
       render();
     };
@@ -1347,7 +1371,10 @@ function renderCourseCard(){
         // one now worth holding on to.
         ladiesSi: d.ladiesSi ? (d.usingLadies ? d.mensSi.slice() : d.ladiesSi.slice()) : null
       };
-      rememberCourse(course);
+      // A new name on the same numbers is a rename. If the numbers changed too it
+      // may be a different course typed over this one, so keep both.
+      const renaming = d.was && [d.was.si, d.was.ladiesSi].some(row => row && row.join() === course.si.join());
+      rememberCourse(course, renaming ? d.was : null);
       if(use){
         state.course = course;
         applyCourseStrokes();

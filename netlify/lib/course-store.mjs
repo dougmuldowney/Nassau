@@ -47,8 +47,12 @@ export function validate(course) {
 
 // Must match courseKey() in index.html exactly. The tee is not part of it:
 // stroke index is a property of the course, not of where you tee off, so
-// keying on it would file one course as several.
-export const keyOf = (c) => (c.name || "").trim().toLowerCase();
+// keying on it would file one course as several. Punctuation and spacing are
+// ignored so a hyphen and a long dash do not make two courses.
+export const keyOf = (c) => {
+  const name = (c.name || "").normalize("NFKC").toLowerCase().trim();
+  return name.replace(/[^\p{L}\p{N}]+/gu, " ").trim() || name;
+};
 
 const visible = (list) => list.filter((c) => !c.hiddenAt);
 const lastChange = (c) => Math.max(c.updatedAt || 0, c.hiddenAt || 0);
@@ -58,6 +62,22 @@ const sameCourse = (a, b) =>
 
 const stamp = () =>
   new Date().toISOString().replace(/[:.]/g, "-") + "-" + crypto.randomUUID().slice(0, 8);
+const keepVersion = (store, c) =>
+  store.setJSON(`history/${encodeURIComponent(keyOf(c)).slice(0, 300)}/${stamp()}`, c);
+
+// Catalogs written before keys ignored punctuation can hold one course twice.
+// The most recent change wins; the others are returned so they can be filed in
+// history before a write drops them.
+function mergeDuplicates(list) {
+  const byKey = new Map();
+  const dropped = [];
+  for (const c of list) {
+    const other = byKey.get(keyOf(c));
+    if (other) dropped.push(lastChange(c) > lastChange(other) ? other : c);
+    if (!other || lastChange(c) > lastChange(other)) byKey.set(keyOf(c), c);
+  }
+  return { courses: [...byKey.values()], dropped };
+}
 
 // getWithMetadata resolves to null when the key has never been written, which
 // is an ordinary empty library. A failed read is a different thing and must
@@ -67,7 +87,7 @@ async function readAll(store) {
   const entry = await store.getWithMetadata(CATALOG, { consistency: "strong", type: "json" });
   const data = entry ? entry.data : null;
   return {
-    courses: data && Array.isArray(data.courses) ? data.courses : [],
+    ...mergeDuplicates(data && Array.isArray(data.courses) ? data.courses : []),
     etag: entry ? entry.etag : null
   };
 }
@@ -77,9 +97,10 @@ async function readAll(store) {
 // their change. `apply` returns null when there is nothing to do.
 async function mutate(store, apply) {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const { courses, etag } = await readAll(store);
+    const { courses, dropped, etag } = await readAll(store);
     const next = apply(courses);
     if (next === null) return visible(courses);
+    for (const c of dropped) await keepVersion(store, c);
     const opts = etag ? { onlyIfMatch: etag } : { onlyIfNew: true };
     const res = await store.setJSON(CATALOG, { courses: next }, opts);
     // `modified: false` means the precondition failed: someone beat us to it.
@@ -114,21 +135,42 @@ export async function saveCourse(store, course) {
   // Resending the same course is normal (a retry after a dropped reply) and is
   // not a new version.
   if (!known || !sameCourse(known, entry)) {
-    await store.setJSON(`history/${encodeURIComponent(key).slice(0, 300)}/${stamp()}`, entry);
+    await keepVersion(store, entry);
   }
 
+  // Names this course used to have. Hidden in the same write that adds the new
+  // name, unless someone has edited the old one since the rename was made.
+  const old = new Set(
+    (Array.isArray(course.replaces) ? course.replaces : [])
+      .filter((k) => typeof k === "string")
+      .map((k) => keyOf({ name: k }))
+  );
+  old.delete(key);
+
   return mutate(store, (list) => {
-    const at = list.findIndex((c) => keyOf(c) === key);
-    if (at < 0) return list.concat([entry]);
-    if (entry.updatedAt < lastChange(list[at])) return null;
-    if (sameCourse(list[at], entry) && !list[at].hiddenAt) return null;
-    const next = list.slice();
-    next[at] = entry;
-    return next;
+    let changed = false;
+    const next = list.map((c) => {
+      if (!old.has(keyOf(c)) || c.hiddenAt || lastChange(c) > entry.updatedAt) return c;
+      changed = true;
+      return { ...c, hiddenAt: now };
+    });
+    const at = next.findIndex((c) => keyOf(c) === key);
+    if (at < 0) {
+      next.push(entry);
+      changed = true;
+    } else if (
+      entry.updatedAt >= lastChange(next[at]) &&
+      (next[at].hiddenAt || !sameCourse(next[at], entry))
+    ) {
+      next[at] = entry;
+      changed = true;
+    }
+    return changed ? next : null;
   });
 }
 
-export async function hideCourse(store, key) {
+export async function hideCourse(store, name) {
+  const key = keyOf({ name });
   return mutate(store, (list) => {
     const at = list.findIndex((c) => keyOf(c) === key && !c.hiddenAt);
     if (at < 0) return null;

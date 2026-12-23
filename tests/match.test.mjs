@@ -101,6 +101,25 @@ test("best ball counts the lower net score", () => {
   assert.equal(run("sideWinner(1)"), "H");
 });
 
+test("renames made offline carry every old name until sent", () => {
+  const run = loadApp();
+  run("var mk = n => ({name:n, si:BUILTIN_COURSES[0].si, par:BUILTIN_COURSES[0].par})");
+  run("saveSharedCache([Object.assign(mk('A'), {updatedAt:1})])");
+  run("rememberCourse(mk('B'), mk('A')); rememberCourse(mk('C'), mk('B'))");
+  assert.equal(run("loadCourses().map(c => c.name + ':' + c.replaces.sort()).join()"), "C:a,b");
+  assert.equal(run("allCourses().filter(c => !c.builtin).map(c => c.name).join()"), "C");
+  run("rememberCourse(mk('A'), mk('C'))");
+  assert.equal(run("loadCourses().map(c => c.name + ':' + c.replaces.sort()).join()"), "A:b,c");
+});
+
+test("a course someone else deleted stops showing here", () => {
+  const run = loadApp();
+  run("rememberCourse({name:'Gone', si:BUILTIN_COURSES[0].si, par:BUILTIN_COURSES[0].par})");
+  assert.equal(run("allCourses().some(c => c.name === 'Gone')"), true);
+  run("markCourse(loadCourses()[0], {synced:true})");
+  assert.equal(run("allCourses().some(c => c.name === 'Gone')"), false);
+});
+
 test("the newer of your copy and the shared copy of a course is shown", () => {
   const si = Array.from({ length: 18 }, (_, i) => i + 1);
   const c = (o) => ({ name: "Sahalee", si, par: Array(18).fill(4), ...o });
